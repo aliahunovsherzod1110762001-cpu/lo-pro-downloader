@@ -1,0 +1,461 @@
+package com.example.videodownloader
+
+import android.content.ContentValues
+import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import android.os.Build
+import android.os.Environment
+import android.provider.DocumentsContract
+import android.provider.MediaStore
+import android.webkit.MimeTypeMap
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.core.content.FileProvider
+import com.yausername.ffmpeg.FFmpeg
+import com.yausername.youtubedl_android.YoutubeDL
+import com.yausername.youtubedl_android.YoutubeDLRequest
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
+import java.io.IOException
+import java.util.Locale
+
+/** One choice in the "what to download" dialog. */
+data class QualityOption(val label: String, val kind: Kind, val height: Int = 0) {
+    enum class Kind { VIDEO, AUDIO_MP3, AUDIO_ORIGINAL }
+}
+
+/** A finished file: where it lives (content Uri for sharing/opening) and how to show it. */
+data class SavedFile(val uri: Uri, val name: String, val mime: String, val where: String)
+
+/** What yt-dlp told us about a link, plus the choices built from it. */
+data class MediaInfo(
+    val url: String,
+    val title: String,
+    val options: List<QualityOption>,
+    val defaultOption: QualityOption,
+    /** yt-dlp's full answer from step 1, reused in step 2 so the page isn't analysed twice. */
+    val infoJson: File? = null
+)
+
+/**
+ * Holds the download state outside the Activity, so a download keeps going
+ * (and the screen keeps showing progress) when the phone is rotated.
+ */
+object Downloader {
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private const val PROCESS_ID = "video-download"
+    private const val FOLDER = "Lo Pro Downloader"
+    private const val PREFS = "settings"
+    private const val KEY_FOLDER = "save_folder"
+    private const val YOUTUBE_ARGS = "youtube:formats=dashy"
+    private const val PARALLEL_FRAGMENTS = "8"
+    private val SPEED_REGEX = Regex("""at\s+~?\s*([\d.]+)\s*([KMG]i?B)/s""")
+
+    /** Turns yt-dlp's "... at 2.31MiB/s ..." into "2.3 МБ/с" for the status line. */
+    private fun speedOf(line: String?): String? {
+        val m = SPEED_REGEX.find(line ?: return null) ?: return null
+        val value = m.groupValues[1].toDoubleOrNull() ?: return null
+        val unit = when (m.groupValues[2].first()) {
+            'K' -> "КБ/с"
+            'M' -> "МБ/с"
+            else -> "ГБ/с"
+        }
+        return String.format(Locale.US, "%.1f %s", value, unit)
+    }
+
+    var url by mutableStateOf("")
+    var ready by mutableStateOf(false)
+        private set
+    var busy by mutableStateOf(false)
+        private set
+    var progress by mutableFloatStateOf(0f)
+        private set
+    var status by mutableStateOf("Подготовка… (первый запуск может занять до минуты)")
+        private set
+
+    /** Set when the quality list is ready; the screen shows the choice dialog while it is not null. */
+    var info by mutableStateOf<MediaInfo?>(null)
+
+    /** Files from the last finished download (for the "Share" / "Open" buttons). */
+    var lastSaved by mutableStateOf<List<SavedFile>>(emptyList())
+        private set
+
+    /** True right after a download finishes: the screen shows the "Done — share?" dialog. */
+    var showResult by mutableStateOf(false)
+
+    @Volatile private var initStarted = false
+    @Volatile private var cancelled = false
+
+    fun init(context: Context) {
+        if (initStarted) return
+        initStarted = true
+        val app = context.applicationContext
+        scope.launch {
+            try {
+                YoutubeDL.getInstance().init(app)
+                FFmpeg.getInstance().init(app)
+                ready = true
+                status = "Готово. Вставьте ссылку и нажмите «Скачать»."
+            } catch (e: Exception) {
+                initStarted = false
+                status = "Не удалось запустить загрузчик: ${e.message}"
+            }
+        }
+    }
+
+    // ---------- Step 1: ask yt-dlp which qualities exist ----------
+
+    fun fetchInfo(context: Context, link: String) {
+        if (busy || !ready || link.isBlank()) return
+        val app = context.applicationContext
+        val clean = link.trim()
+        busy = true
+        cancelled = false
+        progress = 0f
+        lastSaved = emptyList()
+        status = "Получаю список доступных качеств…"
+        scope.launch {
+            try {
+                val out = withUpdateRetry(app) { _ ->
+                    val request = YoutubeDLRequest(clean).apply {
+                        addOption("-J")
+                        // YouTube: describe files as DASH fragments so step 2 can fetch them in parallel
+                        addOption("--extractor-args", YOUTUBE_ARGS)
+                        addOption("--no-playlist")
+                    }
+                    YoutubeDL.getInstance().execute(request, PROCESS_ID) { _, _, _ -> }.out
+                }
+                // Keep yt-dlp's answer: the download step loads it instead of analysing the page again
+                val jsonFile = File(app.cacheDir, "info.json")
+                jsonFile.writeText(out)
+                info = parseInfo(clean, out).copy(infoJson = jsonFile)
+                status = "Выберите качество и папку."
+            } catch (e: Exception) {
+                status = errorText(e)
+            } finally {
+                busy = false
+            }
+        }
+    }
+
+    private fun parseInfo(link: String, json: String): MediaInfo {
+        val root = JSONObject(json.substring(json.indexOf('{').coerceAtLeast(0)))
+        val title = root.optString("title").takeIf { it.isNotBlank() && it != "null" } ?: "Видео"
+        val formats = root.optJSONArray("formats") ?: JSONArray()
+
+        val videoSizes = sortedMapOf<Int, Long>(compareByDescending { it })
+        var audioSize = 0L
+        var hasAudioOnly = false
+        for (i in 0 until formats.length()) {
+            val f = formats.optJSONObject(i) ?: continue
+            val size = f.optLong("filesize", 0L).takeIf { it > 0 } ?: f.optLong("filesize_approx", 0L)
+            val vcodec = f.optString("vcodec", "none")
+            val acodec = f.optString("acodec", "none")
+            val height = f.optInt("height", 0)
+            if (vcodec != "none" && height >= 144) {
+                videoSizes[height] = maxOf(videoSizes[height] ?: 0L, size)
+            } else if (vcodec == "none" && acodec != "none") {
+                hasAudioOnly = true
+                audioSize = maxOf(audioSize, size)
+            }
+        }
+
+        val options = mutableListOf<QualityOption>()
+        for ((height, size) in videoSizes) {
+            val name = when {
+                height >= 2160 -> "${height}p (4K)"
+                height >= 1440 -> "${height}p (2K)"
+                height >= 1080 -> "${height}p (Full HD)"
+                height >= 720 -> "${height}p (HD)"
+                else -> "${height}p"
+            }
+            options += QualityOption(name + sizeText(size + audioSize), QualityOption.Kind.VIDEO, height)
+        }
+        if (options.isEmpty()) {
+            options += QualityOption("Лучшее доступное качество", QualityOption.Kind.VIDEO, 0)
+        }
+        val audioHint = if (hasAudioOnly) sizeText(audioSize) else ""
+        options += QualityOption("Только звук — MP3$audioHint", QualityOption.Kind.AUDIO_MP3)
+        options += QualityOption(
+            "Только звук — оригинал без перекодирования (быстрее)$audioHint",
+            QualityOption.Kind.AUDIO_ORIGINAL
+        )
+
+        val video = options.filter { it.kind == QualityOption.Kind.VIDEO }
+        val default = video.firstOrNull { it.height in 1..1080 } ?: video.first()
+        return MediaInfo(link, title, options, default)
+    }
+
+    private fun sizeText(bytes: Long): String {
+        if (bytes <= 0) return ""
+        val mb = bytes / 1024.0 / 1024.0
+        return if (mb >= 1024) String.format(Locale.US, " · ~%.1f ГБ", mb / 1024)
+        else String.format(Locale.US, " · ~%.0f МБ", mb.coerceAtLeast(1.0))
+    }
+
+    // ---------- Step 2: download the chosen quality ----------
+
+    fun download(context: Context, media: MediaInfo, option: QualityOption, folder: Uri?) {
+        if (busy || !ready) return
+        val app = context.applicationContext
+        info = null
+        busy = true
+        cancelled = false
+        progress = 0f
+        status = "Начинаю загрузку…"
+
+        scope.launch {
+            val tmp = File(app.getExternalFilesDir(null) ?: app.filesDir, "tmp")
+            tmp.deleteRecursively()
+            tmp.mkdirs()
+            try {
+                // Attempt 1 reuses the analysis from step 1 (fast start). If that fails (links expired,
+                // yt-dlp outdated...), attempt 2 updates yt-dlp and analyses the link afresh.
+                fun buildRequest(attempt: Int): YoutubeDLRequest {
+                    val saved = media.infoJson?.takeIf { attempt == 1 && it.exists() }
+                    val request = if (saved != null) {
+                        YoutubeDLRequest(emptyList<String>()).addOption("--load-info-json", saved.absolutePath)
+                    } else {
+                        YoutubeDLRequest(media.url)
+                    }
+                    return request.apply {
+                        addOption("-o", tmp.absolutePath + "/%(title).80B [%(id)s].%(ext)s")
+                        addOption("--no-playlist")
+                        addOption("--no-mtime")
+                        // YouTube limits speed per connection: download 8 fragments at once instead of 1
+                        addOption("--extractor-args", YOUTUBE_ARGS)
+                        addOption("-N", PARALLEL_FRAGMENTS)
+                        when (option.kind) {
+                            QualityOption.Kind.VIDEO -> {
+                                val h = option.height
+                                if (h > 0) {
+                                    addOption("-f", "bv*[height<=$h]+ba/b[height<=$h]/bv*+ba/b")
+                                    addOption("-S", "res:$h,ext:mp4:m4a")
+                                } else {
+                                    addOption("-f", "bv*+ba/b")
+                                }
+                                addOption("--merge-output-format", "mp4")
+                            }
+                            QualityOption.Kind.AUDIO_MP3 -> {
+                                addOption("-f", "ba/b")
+                                addOption("-x")
+                                addOption("--audio-format", "mp3")
+                                addOption("--audio-quality", "0")
+                            }
+                            QualityOption.Kind.AUDIO_ORIGINAL -> {
+                                addOption("-f", "ba[ext=m4a]/ba/b")
+                                addOption("-x")
+                            }
+                        }
+                    }
+                }
+
+                withUpdateRetry(app) { attempt ->
+                    YoutubeDL.getInstance().execute(buildRequest(attempt), PROCESS_ID) { p, eta, line ->
+                        if (p > 0f) {
+                            progress = (p / 100f).coerceIn(0f, 1f)
+                            val parts = mutableListOf("Загрузка: ${p.toInt()}%")
+                            speedOf(line)?.let { parts += it }
+                            if (eta > 0) parts += "осталось ~${eta} с"
+                            status = parts.joinToString(" • ")
+                        }
+                    }
+                }
+
+                status = "Сохраняю файл…"
+                val files = tmp.listFiles().orEmpty()
+                    .filter { it.isFile && !it.name.endsWith(".part") && !it.name.endsWith(".ytdl") }
+                if (files.isEmpty()) throw IOException("Файл не найден после загрузки")
+                val saved = files.map { file ->
+                    if (folder != null) saveToFolder(app, file, folder) else saveToDownloads(app, file)
+                }
+                progress = 1f
+                // The link stays in the field, so the same video can be fetched again (e.g. audio only)
+                status = "Готово! Сохранено:\n" + saved.joinToString("\n") { it.where }
+                lastSaved = saved
+                showResult = true
+            } catch (e: Exception) {
+                status = errorText(e)
+            } finally {
+                tmp.deleteRecursively()
+                busy = false
+            }
+        }
+    }
+
+    /**
+     * Runs a yt-dlp step right away (no slow update check first). Only if it fails, updates
+     * yt-dlp once and tries the same step again; a failed update is skipped silently.
+     */
+    private fun <T> withUpdateRetry(app: Context, step: (attempt: Int) -> T): T {
+        try {
+            return step(1)
+        } catch (first: Exception) {
+            if (cancelled) throw first
+            val before = status
+            status = "Не получилось — обновляю yt-dlp и пробую ещё раз…"
+            try {
+                YoutubeDL.getInstance().updateYoutubeDL(app)
+            } catch (_: Exception) {
+            }
+            if (cancelled) throw first
+            status = before
+            return step(2)
+        }
+    }
+
+    fun cancel() {
+        if (!busy) return
+        cancelled = true
+        status = "Отменяю…"
+        try {
+            YoutubeDL.getInstance().destroyProcessById(PROCESS_ID)
+        } catch (_: Exception) {
+        }
+    }
+
+    /** Sites change often; updating yt-dlp fixes most "unable to extract" errors. */
+    fun updateEngine(context: Context) {
+        if (busy || !ready) return
+        val app = context.applicationContext
+        busy = true
+        progress = 0f
+        status = "Обновляю yt-dlp…"
+        scope.launch {
+            try {
+                val result = YoutubeDL.getInstance().updateYoutubeDL(app)
+                status = when (result?.toString()) {
+                    "ALREADY_UP_TO_DATE" -> "У вас уже последняя версия yt-dlp."
+                    "DONE" -> "yt-dlp обновлён."
+                    else -> "Обновление завершено."
+                }
+            } catch (e: Exception) {
+                // Not an error for the user: we simply keep the yt-dlp that is already installed
+                status = "Обновление сейчас не требуется или недоступно — работаем на текущей версии yt-dlp."
+            } finally {
+                busy = false
+            }
+        }
+    }
+
+    private fun errorText(e: Exception): String = when {
+        cancelled -> "Отменено."
+        (e.message ?: "").contains("403") ->
+            "Ошибка: сайт отказал в доступе (403). Нажмите «Обновить yt-dlp» и попробуйте ещё раз."
+        else -> "Ошибка: " + shortError(e)
+    }
+
+    private fun shortError(e: Exception): String {
+        val lines = (e.message ?: e.toString()).lines().map { it.trim() }.filter { it.isNotEmpty() }
+        val line = lines.lastOrNull { it.startsWith("ERROR") } ?: lines.lastOrNull() ?: e.toString()
+        return line.removePrefix("ERROR:").trim().take(300)
+    }
+
+    // ---------- Save folder ----------
+
+    /** The folder the user picked earlier, or null for the default Downloads/VideoDownloader. */
+    fun savedFolder(context: Context): Uri? {
+        val text = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getString(KEY_FOLDER, null)
+            ?: return null
+        val uri = Uri.parse(text)
+        val stillAllowed = context.contentResolver.persistedUriPermissions
+            .any { it.uri == uri && it.isWritePermission }
+        return if (stillAllowed) uri else null
+    }
+
+    fun setFolder(context: Context, uri: Uri?) {
+        if (uri != null) {
+            context.contentResolver.takePersistableUriPermission(
+                uri, Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+            )
+        }
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+            .putString(KEY_FOLDER, uri?.toString()).apply()
+    }
+
+    fun folderLabel(uri: Uri?): String {
+        if (uri == null) {
+            return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) "Загрузки/$FOLDER (по умолчанию)"
+            else "Папка приложения (по умолчанию)"
+        }
+        val id = try {
+            DocumentsContract.getTreeDocumentId(uri)
+        } catch (_: Exception) {
+            return uri.toString()
+        }
+        val volume = id.substringBefore(':')
+        val path = id.substringAfter(':', "")
+        val root = if (volume == "primary") "Память телефона" else "Карта памяти"
+        return if (path.isEmpty()) root else "$root/$path"
+    }
+
+    private fun mimeOf(file: File): String =
+        MimeTypeMap.getSingleton().getMimeTypeFromExtension(file.extension.lowercase())
+            ?: "application/octet-stream"
+
+    /** Writes the finished file into a folder the user picked with the system folder picker. */
+    private fun saveToFolder(context: Context, file: File, tree: Uri): SavedFile {
+        val resolver = context.contentResolver
+        val parent = DocumentsContract.buildDocumentUriUsingTree(tree, DocumentsContract.getTreeDocumentId(tree))
+        val mime = mimeOf(file)
+        val doc = DocumentsContract.createDocument(resolver, parent, mime, file.name)
+            ?: throw IOException("Не удалось создать файл в выбранной папке")
+        try {
+            val out = resolver.openOutputStream(doc) ?: throw IOException("Не удалось открыть файл для записи")
+            out.use { o -> file.inputStream().use { it.copyTo(o) } }
+        } catch (e: Exception) {
+            try {
+                DocumentsContract.deleteDocument(resolver, doc)
+            } catch (_: Exception) {
+            }
+            throw e
+        }
+        file.delete()
+        return SavedFile(doc, file.name, mime, folderLabel(tree) + "/" + file.name)
+    }
+
+    /** Moves the finished file into the phone's public Downloads/VideoDownloader folder. */
+    private fun saveToDownloads(context: Context, file: File): SavedFile {
+        val mime = mimeOf(file)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val resolver = context.contentResolver
+            val values = ContentValues().apply {
+                put(MediaStore.MediaColumns.DISPLAY_NAME, file.name)
+                put(MediaStore.MediaColumns.MIME_TYPE, mime)
+                put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/" + FOLDER)
+                put(MediaStore.MediaColumns.IS_PENDING, 1)
+            }
+            val uri: Uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                ?: throw IOException("Не удалось создать файл в папке «Загрузки»")
+            try {
+                val out = resolver.openOutputStream(uri)
+                    ?: throw IOException("Не удалось открыть файл для записи")
+                out.use { o -> file.inputStream().use { it.copyTo(o) } }
+                val done = ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) }
+                resolver.update(uri, done, null, null)
+            } catch (e: Exception) {
+                resolver.delete(uri, null, null)
+                throw e
+            }
+            file.delete()
+            return SavedFile(uri, file.name, mime, "Загрузки/$FOLDER/${file.name}")
+        } else {
+            // Android 9 and older: keep it in the app's own folder (no storage permission needed)
+            val dir = File(context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS), FOLDER)
+            dir.mkdirs()
+            val dest = File(dir, file.name)
+            file.copyTo(dest, overwrite = true)
+            file.delete()
+            val uri = FileProvider.getUriForFile(context, context.packageName + ".files", dest)
+            return SavedFile(uri, file.name, mime, dest.absolutePath)
+        }
+    }
+}

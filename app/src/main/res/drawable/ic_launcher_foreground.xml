@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Original icon: play button + download arrow into a tray -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M54,24a15,15 0,1 1,0 30a15,15 0,1 1,0 -30z" />
+    <path
+        android:fillColor="#FF4338CA"
+        android:pathData="M50,31.5L50,46.5L62,39Z" />
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M51,57H57V66H64L54,77L44,66H51Z" />
+    <path
+        android:pathData="M35,73V81H73V73"
+        android:strokeWidth="5"
+        android:strokeColor="#FFFFFFFF"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round" />
+</vector>
