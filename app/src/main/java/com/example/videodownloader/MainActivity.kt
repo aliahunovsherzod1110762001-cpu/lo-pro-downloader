@@ -1,5 +1,10 @@
 package com.example.videodownloader
 
+import androidx.compose.runtime.LaunchedEffect
+import androidx.core.content.ContextCompat
+import android.os.Build
+import android.content.pm.PackageManager
+import android.Manifest
 import android.content.ClipboardManager
 import android.content.Intent
 import android.os.Bundle
@@ -83,6 +88,16 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onStart() {
+        super.onStart()
+        Downloader.appVisible = true
+    }
+
+    override fun onStop() {
+        super.onStop()
+        Downloader.appVisible = false
+    }
+
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         handleShare(intent)
@@ -106,6 +121,15 @@ fun DownloaderScreen() {
 
     val filePicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) PlayerActivity.open(context, uri, context.contentResolver.getType(uri), null)
+    }
+    // Android 13+: notifications must be allowed to see background download progress
+    val notificationPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { }
+    LaunchedEffect(Unit) {
+        if (Build.VERSION.SDK_INT >= 33 &&
+            ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) {
+            notificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
+        }
     }
     val folderPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
         if (uri != null) {
@@ -289,7 +313,7 @@ fun DownloaderScreen() {
             }
 
             Text(
-                "Совет: в YouTube нажмите «Поделиться» и выберите Lo Pro Downloader — ссылка подставится сама.",
+                "Совет: в YouTube или Instagram нажмите «Поделиться» и выберите Lo Pro Downloader — ссылка подставится сама. Загрузка продолжится, даже если свернуть приложение.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )

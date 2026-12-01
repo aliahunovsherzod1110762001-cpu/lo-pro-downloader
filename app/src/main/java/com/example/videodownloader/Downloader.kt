@@ -44,7 +44,9 @@ data class MediaInfo(
     /** yt-dlp's full answer from step 1, reused in step 2 so the page isn't analysed twice. */
     val infoJson: File? = null,
     /** An Instagram post with photos (or several slides): downloaded file by file, without yt-dlp. */
-    val post: InstagramDirect.Post? = null
+    val post: InstagramDirect.Post? = null,
+    /** Direct link to the video file found by our own Instagram method: downloaded without yt-dlp (faster). */
+    val directVideo: InstagramDirect.Item? = null
 )
 
 /**
@@ -73,6 +75,22 @@ object Downloader {
         return String.format(Locale.US, "%.1f %s", value, unit)
     }
 
+    /** A readable status for yt-dlp lines that carry no percentage yet. */
+    private fun stageOf(line: String?): String? {
+        val l = line ?: return null
+        return when {
+            l.contains("Downloading webpage") || l.contains("Downloading JSON") || l.contains("Downloading API") ||
+                l.contains("Extracting URL") -> "Получаю данные о видео…"
+            l.contains("Downloading m3u8") || l.contains("Downloading MPD") -> "Получаю список фрагментов…"
+            l.startsWith("[download] Destination") -> "Начинаю скачивание файла…"
+            l.contains("[Merger]") -> "Склеиваю видео и звук…"
+            l.contains("[ExtractAudio]") -> "Делаю аудиофайл…"
+            l.contains("[VideoConvertor]") || l.contains("[FixupM3u8]") || l.contains("[Fixup") -> "Довожу файл до готовности…"
+            l.contains("Retrying") || l.contains("retry") -> "Связь прервалась, пробую ещё раз…"
+            else -> null
+        }
+    }
+
     var url by mutableStateOf("")
     var ready by mutableStateOf(false)
         private set
@@ -95,6 +113,9 @@ object Downloader {
 
     /** True right after a download finishes: the screen shows the "Done — share?" dialog. */
     var showResult by mutableStateOf(false)
+
+    /** True while the app's screen is visible; otherwise a "finished" notification is shown. */
+    @Volatile var appVisible = false
 
     @Volatile private var initStarted = false
     @Volatile private var cancelled = false
@@ -128,6 +149,7 @@ object Downloader {
         progress = 0f
         lastSaved = emptyList()
         status = "Получаю список доступных качеств…"
+        DownloadService.start(app)
         scope.launch {
             try {
                 fun analyse(target: String): String {
@@ -136,12 +158,14 @@ object Downloader {
                         // YouTube: describe files as DASH fragments so step 2 can fetch them in parallel
                         addOption("--extractor-args", YOUTUBE_ARGS)
                         addOption("--no-playlist")
+                        addOption("--socket-timeout", "20")
                         Cookies.pathOrNull(app)?.let { addOption("--cookies", it) }
                     }
                     return YoutubeDL.getInstance().execute(request, PROCESS_ID) { _, _, _ -> }.out
                 }
 
                 var target = clean
+                var directVideo: InstagramDirect.Item? = null
                 var out: String
                 if (InstagramDirect.isInstagram(clean)) {
                     // Photos and multi-slide posts: yt-dlp only knows videos, so take the whole post ourselves
@@ -165,6 +189,7 @@ object Downloader {
                         val direct = InstagramDirect.find(clean, knownCode)
                         if (direct != null) {
                             target = direct.url
+                            directVideo = InstagramDirect.Item(direct.url, true)
                             val json = JSONObject(analyse(direct.url).let { it.substring(it.indexOf('{').coerceAtLeast(0)) })
                             json.put("title", direct.title).put("id", direct.shortcode)
                             json.toString()
@@ -178,7 +203,7 @@ object Downloader {
                 // Keep yt-dlp's answer: the download step loads it instead of analysing the page again
                 val jsonFile = File(app.cacheDir, "info.json")
                 jsonFile.writeText(out)
-                info = parseInfo(target, out).copy(infoJson = jsonFile)
+                info = parseInfo(target, out).copy(infoJson = jsonFile, directVideo = directVideo)
                 status = "Выберите качество и папку."
             } catch (e: Exception) {
                 status = errorText(app, clean, e)
@@ -264,6 +289,7 @@ object Downloader {
         cancelled = false
         progress = 0f
         status = "Начинаю загрузку…"
+        DownloadService.start(app)
 
         scope.launch {
             val tmp = File(app.getExternalFilesDir(null) ?: app.filesDir, "tmp")
@@ -286,6 +312,24 @@ object Downloader {
                     status = "Готово! Сохранено файлов: ${saved.size}\n" + saved.joinToString("\n") { it.where }
                     lastSaved = saved
                     showResult = true
+                    finishedInBackground(app, saved)
+                    return@launch
+                }
+                // Instagram video found by our own method: plain HTTP download, no yt-dlp needed
+                val direct = media.directVideo
+                if (direct != null && option.kind == QualityOption.Kind.VIDEO) {
+                    status = "Скачиваю…"
+                    val file = InstagramDirect.downloadItem(direct, File(tmp, media.title.replace(Regex("[\\\\/:*?\"<>|]"), "_")), { p ->
+                        progress = p
+                        status = "Загрузка: ${(p * 100).toInt()}%"
+                    }, { cancelled })
+                    status = "Сохраняю файл…"
+                    val saved = listOf(if (folder != null) saveToFolder(app, file, folder) else saveToDownloads(app, file))
+                    progress = 1f
+                    status = "Готово! Сохранено:\n" + saved.joinToString("\n") { it.where }
+                    lastSaved = saved
+                    showResult = true
+                    finishedInBackground(app, saved)
                     return@launch
                 }
                 // Attempt 1 reuses the analysis from step 1 (fast start). If that fails (links expired,
@@ -304,6 +348,10 @@ object Downloader {
                         // YouTube limits speed per connection: download 8 fragments at once instead of 1
                         addOption("--extractor-args", YOUTUBE_ARGS)
                         addOption("-N", PARALLEL_FRAGMENTS)
+                        // never hang forever on a dead connection: give up after 20 s and retry
+                        addOption("--socket-timeout", "20")
+                        addOption("--retries", "5")
+                        addOption("--fragment-retries", "10")
                         Cookies.pathOrNull(app)?.let { addOption("--cookies", it) }
                         when (option.kind) {
                             QualityOption.Kind.VIDEO -> {
@@ -334,7 +382,9 @@ object Downloader {
 
                 withUpdateRetry(app) { attempt ->
                     YoutubeDL.getInstance().execute(buildRequest(attempt), PROCESS_ID) { p, eta, line ->
-                        if (p > 0f) {
+                        if (p <= 0f) {
+                            stageOf(line)?.let { status = it }
+                        } else {
                             progress = (p / 100f).coerceIn(0f, 1f)
                             val parts = mutableListOf("Загрузка: ${p.toInt()}%")
                             speedOf(line)?.let { parts += it }
@@ -356,12 +406,24 @@ object Downloader {
                 status = "Готово! Сохранено:\n" + saved.joinToString("\n") { it.where }
                 lastSaved = saved
                 showResult = true
+                finishedInBackground(app, saved)
             } catch (e: Exception) {
                 status = errorText(app, media.url, e)
+                if (!appVisible && !cancelled) DownloadService.notifyFinished(app, "Не удалось скачать", status)
             } finally {
                 tmp.deleteRecursively()
                 busy = false
             }
+        }
+    }
+
+    private fun finishedInBackground(app: Context, saved: List<SavedFile>) {
+        if (!appVisible) {
+            DownloadService.notifyFinished(
+                app,
+                if (saved.size > 1) "Скачано файлов: ${saved.size}" else "Файл скачан",
+                saved.joinToString("\n") { it.where }
+            )
         }
     }
 
@@ -403,6 +465,7 @@ object Downloader {
         busy = true
         progress = 0f
         status = "Обновляю yt-dlp…"
+        DownloadService.start(app)
         scope.launch {
             try {
                 val result = YoutubeDL.getInstance().updateYoutubeDL(app)
