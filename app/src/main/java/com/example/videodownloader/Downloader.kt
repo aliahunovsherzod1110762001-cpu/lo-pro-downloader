@@ -178,24 +178,20 @@ object Downloader {
                         return@launch
                     }
                     status = "Получаю список доступных качеств…"
-                    // Instagram: yt-dlp first; if Instagram refuses it, ask Instagram's public pages for the
-                    // file link directly (no login needed for public posts); only then update yt-dlp and retry.
+                    // Instagram video: yt-dlp first (it lists all qualities). If Instagram refuses it, use the
+                    // file link our own method already found; only for other errors update yt-dlp and retry.
                     out = try {
                         analyse(clean)
                     } catch (first: Exception) {
                         if (cancelled) throw first
-                        status = "Instagram не ответил yt-dlp — пробую другой способ…"
-                        val knownCode = Regex("""\[Instagram\] ([A-Za-z0-9_-]+):""").find(first.message ?: "")?.groupValues?.get(1)
-                        val direct = InstagramDirect.find(clean, knownCode)
-                        if (direct != null) {
-                            target = direct.url
-                            directVideo = InstagramDirect.Item(direct.url, true)
-                            val json = JSONObject(analyse(direct.url).let { it.substring(it.indexOf('{').coerceAtLeast(0)) })
-                            json.put("title", direct.title).put("id", direct.shortcode)
-                            json.toString()
-                        } else {
-                            withUpdateRetry(app) { attempt -> if (attempt == 1) throw first else analyse(clean) }
+                        val video = post?.items?.firstOrNull { it.isVideo }
+                        if (video != null) {
+                            info = directVideoInfo(post!!, video)
+                            status = "Выберите качество и папку."
+                            return@launch
                         }
+                        if (isInstagramAccessProblem(first.message ?: "")) throw first
+                        withUpdateRetry(app) { attempt -> if (attempt == 1) throw first else analyse(clean) }
                     }
                 } else {
                     out = withUpdateRetry(app) { _ -> analyse(clean) }
@@ -212,6 +208,27 @@ object Downloader {
             }
         }
     }
+
+    /** Choice dialog for an Instagram video found by our own method (downloaded directly, without yt-dlp). */
+    private fun directVideoInfo(post: InstagramDirect.Post, video: InstagramDirect.Item): MediaInfo {
+        val best = QualityOption("Лучшее качество (MP4)", QualityOption.Kind.VIDEO, 0)
+        return MediaInfo(
+            url = video.url,
+            title = post.title,
+            options = listOf(
+                best,
+                QualityOption("Только звук — MP3", QualityOption.Kind.AUDIO_MP3),
+                QualityOption("Только звук — оригинал без перекодирования (быстрее)", QualityOption.Kind.AUDIO_ORIGINAL)
+            ),
+            defaultOption = best,
+            directVideo = video
+        )
+    }
+
+    /** Instagram errors that no update can fix: the post needs a (grown-up) logged-in account or is private. */
+    private fun isInstagramAccessProblem(message: String) = listOf(
+        "certain audiences", "isn't available", "not available", "login", "log in", "private", "age-restricted", "age restricted"
+    ).any { message.contains(it, ignoreCase = true) }
 
     /** The choice dialog for a post with photos / several slides. */
     private fun postInfo(link: String, post: InstagramDirect.Post): MediaInfo {
@@ -486,10 +503,19 @@ object Downloader {
     private fun errorText(app: Context, link: String, e: Exception): String {
         val message = e.message ?: ""
         val instagram = link.contains("instagram.com", ignoreCase = true) || message.contains("[Instagram]")
-        val loginProblem = listOf("No video formats", "login", "log in", "cookies", "rate-limit", "not available", "Requested content")
+        val loginProblem = listOf("No video formats", "login", "log in", "cookies", "rate-limit", "not available",
+            "isn't available", "Requested content", "certain audiences")
+            .any { message.contains(it, ignoreCase = true) }
+        val ageLimited = listOf("certain audiences", "age-restricted", "age restricted")
             .any { message.contains(it, ignoreCase = true) }
         return when {
             cancelled -> "Отменено."
+            instagram && ageLimited && !Cookies.isInstagramSignedIn(app) -> {
+                needsInstagramLogin = true
+                "У этого видео в Instagram ограничение по возрасту или по стране: Instagram показывает его только " +
+                    "вошедшим в аккаунт взрослым пользователям. Без входа его не может скачать ни одна программа. " +
+                    "Если нужно — нажмите «Войти в Instagram» ниже."
+            }
             instagram && loginProblem && !Cookies.isInstagramSignedIn(app) -> {
                 needsInstagramLogin = true
                 "Не удалось скачать из Instagram ни одним способом. Обычно так бывает, если аккаунт закрытый, " +
