@@ -231,6 +231,43 @@ fun DownloaderScreen() {
                 }
             }
 
+            // ---- Instagram sign-in (Instagram shows most videos only to logged-in users) ----
+            var signedIn by remember { mutableStateOf(Cookies.isInstagramSignedIn(context)) }
+            val loginLauncher = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) {
+                signedIn = Cookies.isInstagramSignedIn(context)
+                if (signedIn) {
+                    Downloader.needsInstagramLogin = false
+                    if (Downloader.url.isNotBlank() && ready && !busy) Downloader.fetchInfo(context, Downloader.url)
+                }
+            }
+            if (signedIn) {
+                ToolTile(
+                    icon = R.drawable.ic_account,
+                    title = "Instagram: вход выполнен",
+                    subtitle = if (Downloader.needsInstagramLogin) "Нажмите, чтобы войти заново" else "Нажмите, чтобы выйти",
+                    enabled = !busy,
+                    modifier = Modifier.fillMaxWidth(),
+                    onClick = {
+                        if (Downloader.needsInstagramLogin) {
+                            Cookies.signOutInstagram(context)
+                            loginLauncher.launch(Intent(context, LoginActivity::class.java))
+                        } else {
+                            Cookies.signOutInstagram(context)
+                            signedIn = false
+                        }
+                    }
+                )
+            } else {
+                ToolTile(
+                    icon = R.drawable.ic_account,
+                    title = "Войти в Instagram",
+                    subtitle = "Нужно для скачивания большинства видео из Instagram",
+                    enabled = !busy,
+                    modifier = Modifier.fillMaxWidth(),
+                    onClick = { loginLauncher.launch(Intent(context, LoginActivity::class.java)) }
+                )
+            }
+
             // ---- Tools ----
             Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                 ToolTile(

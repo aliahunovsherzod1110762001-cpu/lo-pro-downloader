@@ -28,6 +28,14 @@
             </intent-filter>
         </activity>
 
+        <!-- Instagram's own login page, so yt-dlp can fetch videos that need a signed-in account -->
+        <activity
+            android:name=".LoginActivity"
+            android:exported="false"
+            android:label="Вход в Instagram"
+            android:theme="@style/Theme.VideoDownloader"
+            android:windowSoftInputMode="adjustResize" />
+
         <activity
             android:name=".AboutActivity"
             android:exported="false"

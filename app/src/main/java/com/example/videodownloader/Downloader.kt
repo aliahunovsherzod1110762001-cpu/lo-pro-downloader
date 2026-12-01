@@ -88,6 +88,9 @@ object Downloader {
     var lastSaved by mutableStateOf<List<SavedFile>>(emptyList())
         private set
 
+    /** Set when Instagram refused the video because the user isn't signed in: the screen offers "Sign in". */
+    var needsInstagramLogin by mutableStateOf(false)
+
     /** True right after a download finishes: the screen shows the "Done — share?" dialog. */
     var showResult by mutableStateOf(false)
 
@@ -119,6 +122,7 @@ object Downloader {
         val clean = link.trim()
         busy = true
         cancelled = false
+        needsInstagramLogin = false
         progress = 0f
         lastSaved = emptyList()
         status = "Получаю список доступных качеств…"
@@ -130,6 +134,7 @@ object Downloader {
                         // YouTube: describe files as DASH fragments so step 2 can fetch them in parallel
                         addOption("--extractor-args", YOUTUBE_ARGS)
                         addOption("--no-playlist")
+                        Cookies.pathOrNull(app)?.let { addOption("--cookies", it) }
                     }
                     YoutubeDL.getInstance().execute(request, PROCESS_ID) { _, _, _ -> }.out
                 }
@@ -139,7 +144,7 @@ object Downloader {
                 info = parseInfo(clean, out).copy(infoJson = jsonFile)
                 status = "Выберите качество и папку."
             } catch (e: Exception) {
-                status = errorText(e)
+                status = errorText(app, clean, e)
             } finally {
                 busy = false
             }
@@ -233,6 +238,7 @@ object Downloader {
                         // YouTube limits speed per connection: download 8 fragments at once instead of 1
                         addOption("--extractor-args", YOUTUBE_ARGS)
                         addOption("-N", PARALLEL_FRAGMENTS)
+                        Cookies.pathOrNull(app)?.let { addOption("--cookies", it) }
                         when (option.kind) {
                             QualityOption.Kind.VIDEO -> {
                                 val h = option.height
@@ -283,7 +289,7 @@ object Downloader {
                 lastSaved = saved
                 showResult = true
             } catch (e: Exception) {
-                status = errorText(e)
+                status = errorText(app, media.url, e)
             } finally {
                 tmp.deleteRecursively()
                 busy = false
@@ -346,11 +352,26 @@ object Downloader {
         }
     }
 
-    private fun errorText(e: Exception): String = when {
-        cancelled -> "Отменено."
-        (e.message ?: "").contains("403") ->
-            "Ошибка: сайт отказал в доступе (403). Нажмите «Обновить yt-dlp» и попробуйте ещё раз."
-        else -> "Ошибка: " + shortError(e)
+    private fun errorText(app: Context, link: String, e: Exception): String {
+        val message = e.message ?: ""
+        val instagram = link.contains("instagram.com", ignoreCase = true) || message.contains("[Instagram]")
+        val loginProblem = listOf("No video formats", "login", "log in", "cookies", "rate-limit", "not available", "Requested content")
+            .any { message.contains(it, ignoreCase = true) }
+        return when {
+            cancelled -> "Отменено."
+            instagram && loginProblem && !Cookies.isInstagramSignedIn(app) -> {
+                needsInstagramLogin = true
+                "Instagram показывает это видео только после входа в аккаунт. Нажмите «Войти в Instagram» ниже, затем снова «Скачать»."
+            }
+            instagram && loginProblem -> {
+                needsInstagramLogin = true
+                "Instagram не отдал видео. Возможно, это пост только с фото, видео удалено или аккаунт закрыт. " +
+                    "Если с этой ссылкой всё в порядке — войдите в Instagram заново."
+            }
+            message.contains("403") ->
+                "Ошибка: сайт отказал в доступе (403). Нажмите «Обновить yt-dlp» и попробуйте ещё раз."
+            else -> "Ошибка: " + shortError(e)
+        }
     }
 
     private fun shortError(e: Exception): String {
