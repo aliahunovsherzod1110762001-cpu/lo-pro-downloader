@@ -128,20 +128,45 @@ object Downloader {
         status = "Получаю список доступных качеств…"
         scope.launch {
             try {
-                val out = withUpdateRetry(app) { _ ->
-                    val request = YoutubeDLRequest(clean).apply {
+                fun analyse(target: String): String {
+                    val request = YoutubeDLRequest(target).apply {
                         addOption("-J")
                         // YouTube: describe files as DASH fragments so step 2 can fetch them in parallel
                         addOption("--extractor-args", YOUTUBE_ARGS)
                         addOption("--no-playlist")
                         Cookies.pathOrNull(app)?.let { addOption("--cookies", it) }
                     }
-                    YoutubeDL.getInstance().execute(request, PROCESS_ID) { _, _, _ -> }.out
+                    return YoutubeDL.getInstance().execute(request, PROCESS_ID) { _, _, _ -> }.out
+                }
+
+                var target = clean
+                var out: String
+                if (InstagramDirect.isInstagram(clean)) {
+                    // Instagram: yt-dlp first; if Instagram refuses it, ask Instagram's public pages for the
+                    // file link directly (no login needed for public posts); only then update yt-dlp and retry.
+                    out = try {
+                        analyse(clean)
+                    } catch (first: Exception) {
+                        if (cancelled) throw first
+                        status = "Instagram не ответил yt-dlp — пробую другой способ…"
+                        val knownCode = Regex("""\[Instagram\] ([A-Za-z0-9_-]+):""").find(first.message ?: "")?.groupValues?.get(1)
+                        val direct = InstagramDirect.find(clean, knownCode)
+                        if (direct != null) {
+                            target = direct.url
+                            val json = JSONObject(analyse(direct.url).let { it.substring(it.indexOf('{').coerceAtLeast(0)) })
+                            json.put("title", direct.title).put("id", direct.shortcode)
+                            json.toString()
+                        } else {
+                            withUpdateRetry(app) { attempt -> if (attempt == 1) throw first else analyse(clean) }
+                        }
+                    }
+                } else {
+                    out = withUpdateRetry(app) { _ -> analyse(clean) }
                 }
                 // Keep yt-dlp's answer: the download step loads it instead of analysing the page again
                 val jsonFile = File(app.cacheDir, "info.json")
                 jsonFile.writeText(out)
-                info = parseInfo(clean, out).copy(infoJson = jsonFile)
+                info = parseInfo(target, out).copy(infoJson = jsonFile)
                 status = "Выберите качество и папку."
             } catch (e: Exception) {
                 status = errorText(app, clean, e)
@@ -361,7 +386,9 @@ object Downloader {
             cancelled -> "Отменено."
             instagram && loginProblem && !Cookies.isInstagramSignedIn(app) -> {
                 needsInstagramLogin = true
-                "Instagram показывает это видео только после входа в аккаунт. Нажмите «Войти в Instagram» ниже, затем снова «Скачать»."
+                "Не удалось скачать из Instagram ни одним способом. Обычно так бывает, если аккаунт закрытый, " +
+                    "пост удалён, в нём только фото или есть ограничение по возрасту. " +
+                    "Для закрытых аккаунтов можно войти в Instagram (кнопка ниже)."
             }
             instagram && loginProblem -> {
                 needsInstagramLogin = true

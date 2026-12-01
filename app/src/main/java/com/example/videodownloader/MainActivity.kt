@@ -257,11 +257,12 @@ fun DownloaderScreen() {
                         }
                     }
                 )
-            } else {
+            } else if (Downloader.needsInstagramLogin) {
+                // shown only when a post really can't be fetched without an account (e.g. a private one)
                 ToolTile(
                     icon = R.drawable.ic_account,
                     title = "Войти в Instagram",
-                    subtitle = "Нужно для скачивания большинства видео из Instagram",
+                    subtitle = "Не обязательно. Нужно только для закрытых аккаунтов",
                     enabled = !busy,
                     modifier = Modifier.fillMaxWidth(),
                     onClick = { loginLauncher.launch(Intent(context, LoginActivity::class.java)) }
