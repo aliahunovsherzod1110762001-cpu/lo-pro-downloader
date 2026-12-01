@@ -29,7 +29,7 @@ import java.util.Locale
 
 /** One choice in the "what to download" dialog. */
 data class QualityOption(val label: String, val kind: Kind, val height: Int = 0) {
-    enum class Kind { VIDEO, AUDIO_MP3, AUDIO_ORIGINAL }
+    enum class Kind { VIDEO, AUDIO_MP3, AUDIO_ORIGINAL, POST }
 }
 
 /** A finished file: where it lives (content Uri for sharing/opening) and how to show it. */
@@ -42,7 +42,9 @@ data class MediaInfo(
     val options: List<QualityOption>,
     val defaultOption: QualityOption,
     /** yt-dlp's full answer from step 1, reused in step 2 so the page isn't analysed twice. */
-    val infoJson: File? = null
+    val infoJson: File? = null,
+    /** An Instagram post with photos (or several slides): downloaded file by file, without yt-dlp. */
+    val post: InstagramDirect.Post? = null
 )
 
 /**
@@ -142,6 +144,16 @@ object Downloader {
                 var target = clean
                 var out: String
                 if (InstagramDirect.isInstagram(clean)) {
+                    // Photos and multi-slide posts: yt-dlp only knows videos, so take the whole post ourselves
+                    status = "Смотрю, что в посте…"
+                    val post = InstagramDirect.findPost(clean)
+                    if (cancelled) throw IOException("Отменено")
+                    if (post != null && (post.items.size > 1 || post.videos == 0)) {
+                        info = postInfo(clean, post)
+                        status = "Выберите, что скачать, и папку."
+                        return@launch
+                    }
+                    status = "Получаю список доступных качеств…"
                     // Instagram: yt-dlp first; if Instagram refuses it, ask Instagram's public pages for the
                     // file link directly (no login needed for public posts); only then update yt-dlp and retry.
                     out = try {
@@ -174,6 +186,17 @@ object Downloader {
                 busy = false
             }
         }
+    }
+
+    /** The choice dialog for a post with photos / several slides. */
+    private fun postInfo(link: String, post: InstagramDirect.Post): MediaInfo {
+        val parts = listOfNotNull(
+            post.photos.takeIf { it > 0 }?.let { "$it фото" },
+            post.videos.takeIf { it > 0 }?.let { "$it видео" }
+        ).joinToString(" и ")
+        val label = if (post.items.size == 1) "Фото в лучшем качестве" else "Весь пост: $parts"
+        val option = QualityOption(label, QualityOption.Kind.POST)
+        return MediaInfo(link, post.title, listOf(option), option, post = post)
     }
 
     private fun parseInfo(link: String, json: String): MediaInfo {
@@ -247,6 +270,24 @@ object Downloader {
             tmp.deleteRecursively()
             tmp.mkdirs()
             try {
+                val post = media.post
+                if (option.kind == QualityOption.Kind.POST && post != null) {
+                    val total = post.items.size
+                    val files = post.items.mapIndexed { i, item ->
+                        status = if (total > 1) "Скачиваю ${i + 1} из $total…" else "Скачиваю…"
+                        val name = File(tmp, if (total > 1) "Instagram_${post.shortcode}_${i + 1}" else "Instagram_${post.shortcode}")
+                        InstagramDirect.downloadItem(item, name, { p -> progress = (i + p) / total }, { cancelled })
+                    }
+                    status = "Сохраняю файлы…"
+                    val saved = files.map { file ->
+                        if (folder != null) saveToFolder(app, file, folder) else saveToDownloads(app, file)
+                    }
+                    progress = 1f
+                    status = "Готово! Сохранено файлов: ${saved.size}\n" + saved.joinToString("\n") { it.where }
+                    lastSaved = saved
+                    showResult = true
+                    return@launch
+                }
                 // Attempt 1 reuses the analysis from step 1 (fast start). If that fails (links expired,
                 // yt-dlp outdated...), attempt 2 updates yt-dlp and analyses the link afresh.
                 fun buildRequest(attempt: Int): YoutubeDLRequest {
@@ -285,6 +326,8 @@ object Downloader {
                                 addOption("-f", "ba[ext=m4a]/ba/b")
                                 addOption("-x")
                             }
+                            // whole posts are downloaded directly above, never through yt-dlp
+                            QualityOption.Kind.POST -> addOption("-f", "b")
                         }
                     }
                 }
@@ -473,15 +516,19 @@ object Downloader {
     /** Moves the finished file into the phone's public Downloads/VideoDownloader folder. */
     private fun saveToDownloads(context: Context, file: File): SavedFile {
         val mime = mimeOf(file)
+        val isImage = mime.startsWith("image/")
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val resolver = context.contentResolver
+            // photos go to Pictures (so they appear in the gallery), everything else to Downloads
+            val baseDir = if (isImage) Environment.DIRECTORY_PICTURES else Environment.DIRECTORY_DOWNLOADS
             val values = ContentValues().apply {
                 put(MediaStore.MediaColumns.DISPLAY_NAME, file.name)
                 put(MediaStore.MediaColumns.MIME_TYPE, mime)
-                put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/" + FOLDER)
+                put(MediaStore.MediaColumns.RELATIVE_PATH, baseDir + "/" + FOLDER)
                 put(MediaStore.MediaColumns.IS_PENDING, 1)
             }
-            val uri: Uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+            val collection = if (isImage) MediaStore.Images.Media.EXTERNAL_CONTENT_URI else MediaStore.Downloads.EXTERNAL_CONTENT_URI
+            val uri: Uri = resolver.insert(collection, values)
                 ?: throw IOException("Не удалось создать файл в папке «Загрузки»")
             try {
                 val out = resolver.openOutputStream(uri)
@@ -494,7 +541,7 @@ object Downloader {
                 throw e
             }
             file.delete()
-            return SavedFile(uri, file.name, mime, "Загрузки/$FOLDER/${file.name}")
+            return SavedFile(uri, file.name, mime, (if (isImage) "Изображения" else "Загрузки") + "/$FOLDER/${file.name}")
         } else {
             // Android 9 and older: keep it in the app's own folder (no storage permission needed)
             val dir = File(context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS), FOLDER)

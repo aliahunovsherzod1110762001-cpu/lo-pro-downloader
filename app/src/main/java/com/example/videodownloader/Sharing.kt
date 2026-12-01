@@ -32,7 +32,18 @@ fun shareFiles(context: Context, files: List<SavedFile>) {
     }
 }
 
-/** Opens the file in the built-in VLC player. */
+/** Opens a video/audio file in the built-in VLC player, a photo in the phone's gallery. */
 fun openFile(context: Context, file: SavedFile) {
+    if (file.mime.startsWith("image/")) {
+        val view = Intent(Intent.ACTION_VIEW)
+            .setDataAndType(file.uri, file.mime)
+            .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        try {
+            context.startActivity(view)
+        } catch (_: ActivityNotFoundException) {
+            Toast.makeText(context, "Нет приложения, чтобы открыть фото", Toast.LENGTH_SHORT).show()
+        }
+        return
+    }
     PlayerActivity.open(context, file.uri, file.mime, file.name)
 }

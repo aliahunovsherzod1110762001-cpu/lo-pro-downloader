@@ -203,7 +203,7 @@ fun DownloaderScreen() {
                             )
                             Spacer(Modifier.width(8.dp))
                             Text(
-                                "Файл сохранён",
+                                if (saved.size > 1) "Сохранено файлов: ${saved.size}" else "Файл сохранён",
                                 style = MaterialTheme.typography.titleMedium,
                                 color = MaterialTheme.colorScheme.onTertiaryContainer
                             )
@@ -506,13 +506,34 @@ fun DownloadSheet(
                 overflow = TextOverflow.Ellipsis
             )
 
-            Text("Видео", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
-            media.options.filter { it.kind == QualityOption.Kind.VIDEO }.forEach { option ->
-                OptionRow(option, option == selected, R.drawable.ic_play_circle) { selected = option }
+            val postOptions = media.options.filter { it.kind == QualityOption.Kind.POST }
+            if (postOptions.isNotEmpty()) {
+                Text("Пост", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
+                postOptions.forEach { option ->
+                    OptionRow(option, option == selected, R.drawable.ic_image) { selected = option }
+                }
+                media.post?.let { post ->
+                    Text(
+                        if (post.items.size > 1) "Все ${post.items.size} файлов поста сохранятся по порядку: фото в JPG, видео в MP4."
+                        else "Фото сохранится в исходном качестве.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
             }
-            Text("Только звук", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
-            media.options.filter { it.kind != QualityOption.Kind.VIDEO }.forEach { option ->
-                OptionRow(option, option == selected, R.drawable.ic_music) { selected = option }
+            val videoOptions = media.options.filter { it.kind == QualityOption.Kind.VIDEO }
+            if (videoOptions.isNotEmpty()) {
+                Text("Видео", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
+                videoOptions.forEach { option ->
+                    OptionRow(option, option == selected, R.drawable.ic_play_circle) { selected = option }
+                }
+            }
+            val audioOptions = media.options.filter { it.kind == QualityOption.Kind.AUDIO_MP3 || it.kind == QualityOption.Kind.AUDIO_ORIGINAL }
+            if (audioOptions.isNotEmpty()) {
+                Text("Только звук", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
+                audioOptions.forEach { option ->
+                    OptionRow(option, option == selected, R.drawable.ic_music) { selected = option }
+                }
             }
 
             Text("Куда сохранить", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
@@ -577,7 +598,7 @@ fun ResultDialog(files: List<SavedFile>, onDismiss: () -> Unit) {
         title = { Text("Готово!") },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Text("Файл сохранён:", style = MaterialTheme.typography.bodyMedium)
+                Text(if (files.size > 1) "Сохранено файлов: ${files.size}" else "Файл сохранён:", style = MaterialTheme.typography.bodyMedium)
                 files.forEach { Text(it.where, style = MaterialTheme.typography.bodySmall) }
                 Text(
                     "Можно сразу отправить его в Telegram, WhatsApp или другое приложение.",
